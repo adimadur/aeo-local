@@ -18,6 +18,9 @@ function isUniqueViolation(err: unknown): boolean {
   );
 }
 
+// Tag every log line with which Vercel deployment is processing the event so
+// we can tell aeo.codepup.ai vs aeo-local-adi.vercel.app apart in shared logs.
+
 /**
  * POST /api/webhooks/stripe
  *
@@ -51,7 +54,7 @@ export async function POST(req: Request) {
     return new NextResponse("Webhook secret not configured", { status: 500 });
   }
 
-  const signature = req.headers.get("stripe-signature");
+  const signature = (await headers()).get("stripe-signature");
   if (!signature) {
     return new NextResponse("Missing stripe-signature header", { status: 400 });
   }
@@ -94,13 +97,45 @@ export async function POST(req: Request) {
 /* ─── Handler ────────────────────────────────────────────────────────── */
 
 async function handleCheckoutCompleted(session: Stripe.Checkout.Session) {
-  if (session.mode !== "payment") return;
+  // Tag every log with which deployment is processing this event so we can
+  // tell aeo.codepup.ai vs aeo-local-adi.vercel.app apart in shared logs.
+  const deployment = {
+    vercelUrl: process.env.VERCEL_URL ?? null,
+    commitSha: process.env.VERCEL_GIT_COMMIT_SHA?.slice(0, 7) ?? null,
+  };
+  const sessionSnapshot = {
+    sessionId: session.id,
+    mode: session.mode,
+    paymentStatus: session.payment_status,
+    paymentIntentRaw:
+      typeof session.payment_intent === "string"
+        ? session.payment_intent
+        : session.payment_intent === null
+          ? null
+          : (session.payment_intent?.id ?? "object_without_id"),
+    amountTotal: session.amount_total,
+    currency: session.currency,
+    intent: session.metadata?.intent ?? null,
+    deployment,
+  };
+  console.log("[stripe-webhook] checkout.session.completed received", sessionSnapshot);
+
+  if (session.mode !== "payment") {
+    console.log("[stripe-webhook] skip: mode is not 'payment'", sessionSnapshot);
+    return;
+  }
 
   const isPaid = session.payment_status === "paid";
   // 100% off promo code → no charge, no PaymentIntent, but the customer
   // still completed checkout and should get the unlock.
   const isFree = session.payment_status === "no_payment_required";
-  if (!isPaid && !isFree) return;
+  if (!isPaid && !isFree) {
+    console.log(
+      "[stripe-webhook] skip: payment_status is neither 'paid' nor 'no_payment_required'",
+      sessionSnapshot,
+    );
+    return;
+  }
 
   // Idempotency key stored on BrandReportCredit/BrandUnlockCredit.
   // Real payment → pi_xxx. Free promo → free_<sessionId> (cs_* is globally
@@ -116,7 +151,7 @@ async function handleCheckoutCompleted(session: Stripe.Checkout.Session) {
         phase: "stripe-webhook",
         err: "checkout.session.completed missing payment_intent",
         provider: "stripe",
-        context: { sessionId: session.id },
+        context: sessionSnapshot,
       });
       return;
     }
@@ -124,6 +159,11 @@ async function handleCheckoutCompleted(session: Stripe.Checkout.Session) {
   } else {
     paymentIntentId = `free_${session.id}`;
   }
+  console.log("[stripe-webhook] resolved idempotency key", {
+    ...sessionSnapshot,
+    paymentIntentId,
+    branch: isPaid ? "paid" : "free",
+  });
 
   const userId = session.metadata?.userId ?? "";
   const brandId = session.metadata?.brandId ?? "";
@@ -164,6 +204,12 @@ async function handleCheckoutCompleted(session: Stripe.Checkout.Session) {
     });
     revalidateTag(brandCacheTag(brandId), { expire: 0 });
     revalidateTag(userCacheTag(user.clerkId), { expire: 0 });
+    console.log("[stripe-webhook] unlock_brand done", {
+      sessionId: session.id,
+      paymentIntentId,
+      userId: user.id,
+      brandId,
+    });
     return;
   }
 
@@ -173,6 +219,11 @@ async function handleCheckoutCompleted(session: Stripe.Checkout.Session) {
       paymentIntentId,
     });
     revalidateTag(userCacheTag(user.clerkId), { expire: 0 });
+    console.log("[stripe-webhook] new_brand credit granted", {
+      sessionId: session.id,
+      paymentIntentId,
+      userId: user.id,
+    });
     return;
   }
 
