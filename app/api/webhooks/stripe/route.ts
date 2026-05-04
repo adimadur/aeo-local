@@ -141,23 +141,20 @@ async function handleCheckoutCompleted(session: Stripe.Checkout.Session) {
   // Real payment → pi_xxx. Free promo → free_<sessionId> (cs_* is globally
   // unique and stable per session, so it serves the same role).
   let paymentIntentId: string;
-  if (isPaid) {
-    const pi =
-      typeof session.payment_intent === "string"
-        ? session.payment_intent
-        : session.payment_intent?.id;
-    if (!pi) {
-      await logError({
-        phase: "stripe-webhook",
-        err: "checkout.session.completed missing payment_intent",
-        provider: "stripe",
-        context: sessionSnapshot,
-      });
-      return;
-    }
-    paymentIntentId = pi;
-  } else {
+  const pi =
+    typeof session.payment_intent === "string"
+      ? session.payment_intent
+      : session.payment_intent?.id;
+
+  // Treat "paid but no payment_intent" as a free checkout
+  if (!pi) {
     paymentIntentId = `free_${session.id}`;
+    console.log("[stripe-webhook] no payment_intent → treating as free checkout", {
+      ...sessionSnapshot,
+      derivedPaymentIntentId: paymentIntentId,
+    });
+  } else {
+    paymentIntentId = pi;
   }
   console.log("[stripe-webhook] resolved idempotency key", {
     ...sessionSnapshot,
