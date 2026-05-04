@@ -1,0 +1,477 @@
+import * as cheerio from "cheerio";
+import { gotScraping } from "got-scraping";
+import { CookieJar } from "tough-cookie";
+import { CrawledPage, SiteProfile } from "./types";
+import { parseLLMJson } from "./parse-llm-json";
+
+/**
+ * Fetch sitemap.xml and extract <loc> URLs in document order.
+ * Sitemaps list highest-priority pages first, so order is preserved.
+ */
+async function fetchSitemap(baseUrl: string): Promise<string[]> {
+  const urls: string[] = [];
+  const origin = new URL(baseUrl).origin;
+
+  try {
+    const cookieJar = new CookieJar();
+    const res = await gotScraping.get(`${origin}/sitemap.xml`, { cookieJar });
+    if (res.statusCode !== 200) return urls;
+
+    const xml = res.body;
+    const $ = cheerio.load(xml, { xml: true });
+
+    // Handle sitemap index (multiple sitemaps)
+    const sitemapLocs = $("sitemap > loc");
+    if (sitemapLocs.length > 0) {
+      const subSitemaps: string[] = [];
+      sitemapLocs.each((_, el) => {
+        subSitemaps.push($(el).text().trim());
+      });
+      for (const subUrl of subSitemaps) {
+        try {
+          const subRes = await gotScraping.get(subUrl, { cookieJar });
+          if (subRes.statusCode === 200) {
+            const sub$ = cheerio.load(subRes.body, { xml: true });
+            sub$("url > loc").each((_, el) => {
+              urls.push(sub$(el).text().trim());
+            });
+          }
+        } catch {
+          // skip
+        }
+      }
+    }
+
+    // Direct sitemap URLs
+    $("url > loc").each((_, el) => {
+      urls.push($(el).text().trim());
+    });
+  } catch (err) {
+    console.log("[crawler] No sitemap found, falling back to link discovery");
+  }
+
+  console.log(`[crawler] Sitemap returned ${urls.length} URLs`);
+  return urls;
+}
+
+/**
+ * Crawl a website: sitemap first, then BFS link discovery.
+ * Concurrent fetching for speed.
+ */
+export async function crawlSite(
+  startUrl: string,
+  maxPages: number = 10,
+  onPage?: (page: CrawledPage, index: number) => void
+): Promise<CrawledPage[]> {
+  const start = new URL(startUrl);
+  const baseDomain = start.hostname.replace(/^www\./, "");
+  const visited = new Set<string>();
+  const pages: CrawledPage[] = [];
+
+  // Step 1: Get URLs from sitemap
+  const sitemapUrls = await fetchSitemap(startUrl);
+
+  // Step 2: Build initial queue from sitemap + start URL
+  const queue: string[] = [];
+  const enqueued = new Set<string>();
+
+  function enqueue(url: string) {
+    const normalized = normalizeUrl(url);
+    if (!enqueued.has(normalized)) {
+      enqueued.add(normalized);
+      queue.push(normalized);
+    }
+  }
+
+  enqueue(startUrl);
+  for (const url of sitemapUrls) {
+    try {
+      const parsed = new URL(url);
+      if (parsed.hostname.replace(/^www\./, "") === baseDomain) {
+        enqueue(url);
+      }
+    } catch {
+      // skip invalid
+    }
+  }
+
+  console.log(`[crawler] Starting with ${queue.length} URLs (sitemap + seed)`);
+
+  // Step 3: Process queue with concurrency
+  const CONCURRENCY = 5;
+
+  while (queue.length > 0 && pages.length < maxPages) {
+    // Take a batch from the queue
+    const batch: string[] = [];
+    while (batch.length < CONCURRENCY && queue.length > 0) {
+      const url = queue.shift()!;
+      if (!visited.has(url)) {
+        visited.add(url);
+        batch.push(url);
+      }
+    }
+
+    if (batch.length === 0) continue;
+
+    // Fetch all in parallel
+    const results = await Promise.allSettled(
+      batch.map((url) => fetchAndParse(url))
+    );
+
+    for (let i = 0; i < results.length; i++) {
+      if (pages.length >= maxPages) break;
+
+      const result = results[i];
+      if (result.status !== "fulfilled" || !result.value) continue;
+
+      const page = result.value;
+      pages.push(page);
+      onPage?.(page, pages.length - 1);
+
+      // Add discovered links to queue
+      for (const link of page.links) {
+        try {
+          const parsed = new URL(link, batch[i]);
+          if (parsed.hostname.replace(/^www\./, "") === baseDomain) {
+            const normalized = normalizeUrl(parsed.href);
+            if (!visited.has(normalized) && !enqueued.has(normalized)) {
+              enqueued.add(normalized);
+              queue.push(normalized);
+            }
+          }
+        } catch {
+          // skip
+        }
+      }
+    }
+  }
+
+  console.log(`[crawler] Crawl complete: ${pages.length} pages from ${visited.size} visited URLs`);
+  return pages;
+}
+
+async function fetchAndParse(url: string): Promise<CrawledPage | null> {
+  try {
+    const cookieJar = new CookieJar();
+    const res = await gotScraping.get(url, {
+      timeout: { request: 15000 },
+      followRedirect: true,
+      cookieJar,
+      headers: {
+        Accept: "text/html,application/xhtml+xml",
+      },
+    });
+
+    if (res.statusCode !== 200) {
+      console.log(`[crawler] ${url} returned ${res.statusCode}, skipping`);
+      return null;
+    }
+
+    const contentType = res.headers["content-type"] || "";
+    if (!contentType.includes("text/html")) return null;
+
+    const html = res.body;
+    const $ = cheerio.load(html);
+
+    // Extract title and description BEFORE removing elements
+    const title =
+      $("title").text().trim() ||
+      $('meta[property="og:title"]').attr("content") ||
+      "";
+
+    const description =
+      $('meta[name="description"]').attr("content") ||
+      $('meta[property="og:description"]').attr("content") ||
+      "";
+
+    // Extract og:site_name — the most reliable brand name source
+    const ogSiteName = $('meta[property="og:site_name"]').attr("content")?.trim() || "";
+
+    // Extract JSON-LD Organization data
+    let jsonLdOrg: { name?: string; alternateName?: string | string[] } | null = null;
+    $('script[type="application/ld+json"]').each((_, el) => {
+      try {
+        const data = JSON.parse($(el).html() || "");
+        // Handle single object or array of objects
+        const items = Array.isArray(data) ? data : [data];
+        for (const item of items) {
+          if (item["@type"] === "Organization" || item["@type"] === "Brand") {
+            jsonLdOrg = {
+              name: item.name,
+              alternateName: item.alternateName,
+            };
+            break;
+          }
+          // Check @graph array (common in WordPress sites)
+          if (item["@graph"]) {
+            for (const node of item["@graph"]) {
+              if (node["@type"] === "Organization" || node["@type"] === "Brand") {
+                jsonLdOrg = {
+                  name: node.name,
+                  alternateName: node.alternateName,
+                };
+                break;
+              }
+            }
+          }
+        }
+      } catch {
+        // Invalid JSON-LD, skip
+      }
+    });
+
+    // Extract ALL links BEFORE removing nav/footer (that's where links live)
+    const links: string[] = [];
+    $("a[href]").each((_, el) => {
+      const href = $(el).attr("href");
+      if (
+        href &&
+        !href.startsWith("#") &&
+        !href.startsWith("mailto:") &&
+        !href.startsWith("tel:") &&
+        !href.startsWith("javascript:")
+      ) {
+        try {
+          links.push(new URL(href, url).href);
+        } catch {
+          // Invalid URL
+        }
+      }
+    });
+
+    // 1. Extract image alt text before removing images
+    const altTexts: string[] = [];
+    $("img[alt]").each((_, el) => {
+      const alt = $(el).attr("alt")?.trim();
+      if (alt && alt.length > 3) {
+        altTexts.push(`[Image: ${alt}]`);
+      }
+    });
+
+    // 2. Force-open all <details> elements (native HTML accordions)
+    $("details").attr("open", "");
+
+    // 3. Unhide elements hidden by common CSS patterns (tabs, dropdowns)
+    $('[hidden], [aria-hidden="true"]').removeAttr("hidden").removeAttr("aria-hidden");
+    $('[style*="display: none"], [style*="display:none"]').removeAttr("style");
+    $(".hidden, .invisible, .sr-only, .visually-hidden").removeClass(
+      "hidden invisible sr-only visually-hidden"
+    );
+    // Common tab panel patterns — make all panels visible
+    $('[role="tabpanel"]').removeAttr("hidden").removeAttr("aria-hidden");
+    $(".tab-pane, .tab-content, .accordion-body, .collapse").removeClass(
+      "hidden collapse"
+    );
+
+    // NOW remove non-content elements for text extraction
+    $("script, style, noscript, iframe, svg, img, video, audio").remove();
+    $("nav, footer, header").remove();
+    $('[role="navigation"], [role="banner"], [role="contentinfo"]').remove();
+    $(".nav, .navbar, .footer, .sidebar, .menu, .cookie, .cookie-banner").remove();
+
+    // Extract clean text from main content areas
+    const mainContent =
+      $("main").text() || $("article").text() || $('[role="main"]').text();
+    const bodyText = mainContent || $("body").text();
+
+    // Combine body text with image alt texts
+    const combined = [bodyText, ...altTexts].join(" ");
+
+    const text = combined
+      .replace(/\s+/g, " ")
+      .replace(/\n\s*\n/g, "\n")
+      .trim();
+
+    // Lower threshold — some valid pages have short content
+    if (text.length < 20) return null;
+
+    return { url, title, description, ogSiteName, jsonLdOrg, text, links };
+  } catch (err) {
+    console.log(`[crawler] Error fetching ${url}: ${(err as Error).message}`);
+    return null;
+  }
+}
+
+/**
+ * Remove TLD(s) from a domain name.
+ * "thehouseofrare.com" → "thehouseofrare"
+ * "brand.co.uk" → "brand"
+ */
+function extractDomainBase(domain: string): string {
+  const parts = domain.split(".");
+  if (parts.length <= 2) return parts[0];
+  const sld = parts[parts.length - 2];
+  if (["co", "com", "org", "ac", "gov", "net", "edu"].includes(sld)) {
+    return parts.slice(0, -2).join(".");
+  }
+  return parts.slice(0, -1).join(".");
+}
+
+function normalizeUrl(url: string): string {
+  const parsed = new URL(url);
+  parsed.hash = "";
+  parsed.searchParams.delete("utm_source");
+  parsed.searchParams.delete("utm_medium");
+  parsed.searchParams.delete("utm_campaign");
+  parsed.searchParams.delete("utm_content");
+  parsed.searchParams.delete("utm_term");
+  parsed.searchParams.delete("ref");
+  let path = parsed.pathname.replace(/\/+$/, "") || "/";
+  parsed.pathname = path;
+  return parsed.href;
+}
+
+/**
+ * Split text into chunks of roughly `maxTokens` size with overlap.
+ */
+export function chunkText(
+  text: string,
+  maxTokens: number = 500,
+  overlapTokens: number = 50
+): string[] {
+  const maxChars = maxTokens * 4;
+  const overlapChars = overlapTokens * 4;
+
+  if (text.length <= maxChars) return [text];
+
+  const chunks: string[] = [];
+  let start = 0;
+
+  while (start < text.length) {
+    let end = start + maxChars;
+
+    if (end < text.length) {
+      const slice = text.slice(start, end);
+      const lastPeriod = slice.lastIndexOf(". ");
+      const lastNewline = slice.lastIndexOf("\n");
+      const breakPoint = Math.max(lastPeriod, lastNewline);
+      if (breakPoint > maxChars * 0.3) {
+        end = start + breakPoint + 1;
+      }
+    }
+
+    chunks.push(text.slice(start, end).trim());
+    start = end - overlapChars;
+  }
+
+  return chunks.filter((c) => c.length > 20);
+}
+
+export function buildSiteProfile(
+  url: string,
+  pages: CrawledPage[]
+): SiteProfile {
+  const domain = new URL(url).hostname.replace(/^www\./, "");
+  const homepage = pages[0];
+
+  // Smart brand name detection — priority order:
+  // 1. JSON-LD Organization name (most authoritative)
+  // 2. og:site_name (designed specifically for brand name)
+  // 3. Title tag (split on separators, take shortest meaningful part)
+  // 4. Domain name as fallback
+
+  let siteName = domain;
+  const aliases: string[] = [];
+
+  // 1. JSON-LD
+  if (homepage?.jsonLdOrg?.name) {
+    siteName = homepage.jsonLdOrg.name;
+    // Collect alternate names
+    if (homepage.jsonLdOrg.alternateName) {
+      const alts = Array.isArray(homepage.jsonLdOrg.alternateName)
+        ? homepage.jsonLdOrg.alternateName
+        : [homepage.jsonLdOrg.alternateName];
+      aliases.push(...alts);
+    }
+  }
+  // 2. og:site_name
+  else if (homepage?.ogSiteName) {
+    siteName = homepage.ogSiteName;
+  }
+  // 3. Title tag — pick the part after the last separator (usually the brand)
+  else if (homepage?.title) {
+    const parts = homepage.title.split(/[|\-–—:]/);
+    if (parts.length > 1) {
+      // Try the last part first (brand usually at end: "Product | Brand")
+      // If too short, try the first part
+      const lastPart = parts[parts.length - 1].trim();
+      const firstPart = parts[0].trim();
+      siteName = lastPart.length >= 3 ? lastPart : firstPart;
+    } else {
+      siteName = parts[0].trim();
+    }
+  }
+
+  // Also add the title-based name as an alias if different from siteName
+  if (homepage?.title) {
+    const titleParts = homepage.title.split(/[|\-–—:]/);
+    for (const part of titleParts) {
+      const trimmed = part.trim();
+      if (trimmed.length >= 3 && trimmed.toLowerCase() !== siteName.toLowerCase()) {
+        aliases.push(trimmed);
+      }
+    }
+  }
+
+  // Add domain-derived name as alias (e.g., "thehouseofrare" → "house of rare")
+  const domainBase = extractDomainBase(domain);
+  if (domainBase !== siteName.toLowerCase().replace(/\s+/g, "")) {
+    aliases.push(domainBase);
+  }
+
+  const allText = pages.map((p) => p.text).join("\n\n");
+  const content = allText.slice(0, 16000);
+
+  return {
+    url,
+    domain,
+    siteName,
+    brandAliases: [...new Set(aliases.filter(a => a.length >= 2))],
+    description: homepage?.description || "",
+    content,
+    pages,
+  };
+}
+
+// Use Claude to detect sub-brands and aliases from crawled content
+export async function detectBrandAliases(
+  profile: SiteProfile
+): Promise<{ aliases: string[]; brandName?: string }> {
+  const Anthropic = (await import("@anthropic-ai/sdk")).default;
+  const anthropic = new Anthropic();
+
+  const response = await anthropic.messages.create({
+    model: "claude-sonnet-4-20250514",
+    max_tokens: 300,
+    messages: [{
+      role: "user",
+      content: `From this website content, extract the brand name, parent company, and all sub-brands or product lines.
+
+URL: ${profile.url}
+Domain: ${profile.domain}
+Title: ${profile.pages[0]?.title || ""}
+og:site_name: ${profile.pages[0]?.ogSiteName || ""}
+Description: ${profile.description}
+
+Content (first 2000 chars):
+${profile.content.slice(0, 2000)}
+
+Return a JSON object:
+{
+  "brandName": "the primary brand name",
+  "aliases": ["sub-brand1", "parent company", "alternate name", ...]
+}
+Only JSON, no markdown fences, no other text.`,
+    }],
+  });
+
+  const rawText =
+    response.content[0].type === "text" ? response.content[0].text : "{}";
+  const parsed = parseLLMJson<{ brandName?: string; aliases?: string[] }>(rawText, {});
+  const aliases: string[] = Array.isArray(parsed.aliases) ? parsed.aliases : [];
+  const brandName: string | undefined =
+    parsed.brandName && parsed.brandName !== profile.siteName
+      ? parsed.brandName
+      : undefined;
+  return { aliases, brandName };
+}

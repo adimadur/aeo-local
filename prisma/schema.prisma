@@ -1,0 +1,134 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+model User {
+  id                String              @id @default(cuid())
+  clerkId           String              @unique
+  email             String              @unique
+  name              String?
+  createdAt         DateTime            @default(now())
+  updatedAt         DateTime            @updatedAt
+  stripeCustomerId  String?             @unique
+  brands            Brand[]
+  BrandUnlockCredit BrandUnlockCredit[]
+}
+
+model Brand {
+  id                    String              @id @default(cuid())
+  userId                String
+  url                   String
+  domain                String
+  name                  String
+  description           String?
+  createdAt             DateTime            @default(now())
+  industry              String?
+  products              String?
+  brandAliases          Json?
+  crawledContent        String?
+  country               String?             @default("United States")
+  isVisible             Boolean             @default(true)
+  isUnlocked            Boolean             @default(false)
+  stripePaymentIntentId String?             @unique
+  unlockedAt            DateTime?
+  user                  User                @relation(fields: [userId], references: [id], onDelete: Cascade)
+  BrandReportCredit     BrandReportCredit[]
+  categories            Category[]
+  reports               Report[]
+
+  @@index([userId, isVisible, createdAt])
+}
+
+model Category {
+  id      String   @id @default(cuid())
+  brandId String
+  name    String
+  order   Int
+  brand   Brand    @relation(fields: [brandId], references: [id], onDelete: Cascade)
+  prompts Prompt[]
+
+  @@index([brandId])
+}
+
+model Prompt {
+  id         String   @id @default(cuid())
+  categoryId String
+  text       String
+  enabled    Boolean  @default(true)
+  order      Int
+  category   Category @relation(fields: [categoryId], references: [id], onDelete: Cascade)
+
+  @@index([categoryId])
+}
+
+model Report {
+  id              String   @id @default(cuid())
+  brandId         String
+  overallScore    Float
+  mentionRate     Float
+  citationRate    Float
+  avgPosition     String
+  sentiment       Json
+  perLLM          Json
+  perQuestion     Json
+  competitors     Json
+  recommendations Json
+  createdAt       DateTime @default(now())
+  technicalAudit  Json?
+  failureReason   String?
+  startedAt       DateTime @default(now())
+  status          String   @default("complete")
+  updatedAt       DateTime @default(now()) @updatedAt
+  isPartial       Boolean  @default(false)
+  brand           Brand    @relation(fields: [brandId], references: [id], onDelete: Cascade)
+
+  @@index([brandId, createdAt])
+  @@index([brandId, status])
+}
+
+model ErrorLog {
+  id        String   @id @default(cuid())
+  createdAt DateTime @default(now())
+  phase     String
+  severity  String   @default("error")
+  userId    String?
+  brandId   String?
+  reportId  String?
+  provider  String?
+  message   String
+  stack     String?
+  context   Json?
+
+  @@index([createdAt])
+  @@index([reportId, createdAt])
+  @@index([brandId, createdAt])
+  @@index([phase, severity, createdAt])
+}
+
+model BrandReportCredit {
+  id                    String    @id @default(cuid())
+  brandId               String
+  stripePaymentIntentId String    @unique
+  createdAt             DateTime  @default(now())
+  consumedAt            DateTime?
+  consumedByReportId    String?
+  Brand                 Brand     @relation(fields: [brandId], references: [id], onDelete: Cascade)
+
+  @@index([brandId, consumedAt])
+}
+
+model BrandUnlockCredit {
+  id                    String    @id @default(cuid())
+  userId                String
+  stripePaymentIntentId String    @unique
+  createdAt             DateTime  @default(now())
+  consumedAt            DateTime?
+  consumedByBrandId     String?
+  User                  User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, consumedAt])
+}
