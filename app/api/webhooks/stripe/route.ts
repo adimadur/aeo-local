@@ -95,20 +95,34 @@ export async function POST(req: Request) {
 
 async function handleCheckoutCompleted(session: Stripe.Checkout.Session) {
   if (session.mode !== "payment") return;
-  if (session.payment_status !== "paid") return;
 
-  const paymentIntentId =
-    typeof session.payment_intent === "string"
-      ? session.payment_intent
-      : session.payment_intent?.id;
-  if (!paymentIntentId) {
-    await logError({
-      phase: "stripe-webhook",
-      err: "checkout.session.completed missing payment_intent",
-      provider: "stripe",
-      context: { sessionId: session.id },
-    });
-    return;
+  const isPaid = session.payment_status === "paid";
+  // 100% off promo code → no charge, no PaymentIntent, but the customer
+  // still completed checkout and should get the unlock.
+  const isFree = session.payment_status === "no_payment_required";
+  if (!isPaid && !isFree) return;
+
+  // Idempotency key stored on BrandReportCredit/BrandUnlockCredit.
+  // Real payment → pi_xxx. Free promo → free_<sessionId> (cs_* is globally
+  // unique and stable per session, so it serves the same role).
+  let paymentIntentId: string;
+  if (isPaid) {
+    const pi =
+      typeof session.payment_intent === "string"
+        ? session.payment_intent
+        : session.payment_intent?.id;
+    if (!pi) {
+      await logError({
+        phase: "stripe-webhook",
+        err: "checkout.session.completed missing payment_intent",
+        provider: "stripe",
+        context: { sessionId: session.id },
+      });
+      return;
+    }
+    paymentIntentId = pi;
+  } else {
+    paymentIntentId = `free_${session.id}`;
   }
 
   const userId = session.metadata?.userId ?? "";
