@@ -51,7 +51,7 @@ export async function POST(req: Request) {
     return new NextResponse("Webhook secret not configured", { status: 500 });
   }
 
-  const signature = (await headers()).get("stripe-signature");
+  const signature = req.headers.get("stripe-signature");
   if (!signature) {
     return new NextResponse("Missing stripe-signature header", { status: 400 });
   }
